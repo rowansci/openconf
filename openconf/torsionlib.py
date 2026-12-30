@@ -75,54 +75,61 @@ class TorsionLibrary:
             rules: rules to use; bundled CrystalFF library is loaded when omitted
         """
         self.rules = rules if rules is not None else _load_default_rules()
-        self._compiled: list[tuple[Chem.Mol, TorsionRule, int, int]] = []
+        self._compiled: list[tuple[Chem.Mol, TorsionRule, int, int, int, int]] = []
         self._compile_patterns()
 
     def _compile_patterns(self) -> None:
         """Pre-compile SMARTS patterns, skipping any that RDKit cannot parse.
 
-        Also pre-computes the query-atom positions for map numbers :2 and :3
-        (the central bond atoms), since branch atoms in parentheses shift the
-        default indices and make positional indexing unreliable.
+        Also pre-computes the query-atom positions for map numbers :1, :2, :3
+        and :4, since branch atoms in parentheses shift the default indices
+        and make positional indexing unreliable.
         """
         for rule in self.rules:
             pattern = Chem.MolFromSmarts(rule.smarts)
             if pattern is None:
                 continue
-            # Find the query-atom positions for map numbers 2 and 3.
-            pos2 = pos3 = None
+            # Find the query-atom positions for map numbers 1, 2, 3 and 4.
+            pos1 = pos2 = pos3 = pos4 = None
             for i in range(pattern.GetNumAtoms()):
                 m = pattern.GetAtomWithIdx(i).GetAtomMapNum()
-                if m == 2:
+                if m == 1:
+                    pos1 = i
+                elif m == 2:
                     pos2 = i
                 elif m == 3:
                     pos3 = i
-            if pos2 is None or pos3 is None:
+                elif m == 4:
+                    pos4 = i
+            if pos1 is None or pos2 is None or pos3 is None or pos4 is None:
                 continue  # malformed pattern
-            self._compiled.append((pattern, rule, pos2, pos3))
+            self._compiled.append((pattern, rule, pos1, pos2, pos3, pos4))
 
     def _match_dihedral(
         self,
         mol: Chem.Mol,
         dihedral_atoms: tuple[int, int, int, int],
-    ) -> TorsionRule | None:
-        """Return the first matching rule for this dihedral, or None.
+    ) -> tuple[TorsionRule, tuple[int, int, int, int]] | None:
+        """Return the first matching rule and its SMARTS-mapped dihedral.
 
-        The CrystalFF patterns define 4-atom contexts that may not agree with
-        the specific terminal atoms we chose in `_get_dihedral_atoms` (e.g.,
-        amide patterns always include the carbonyl O as atom :1, but our
-        dihedral might use a different neighbor).  We therefore match on the
-        central bond only: atoms :2 and :3 in the SMARTS (`match[1]` and
-        `match[2]`) must equal the rotatable bond atoms, in either direction.
+        The CrystalFF patterns define 4-atom contexts that may use different
+        terminal atoms from the arbitrary neighbors chosen by
+        `_get_dihedral_atoms` (e.g., amide patterns always include the
+        carbonyl O as atom :1).  Match on the central bond atoms :2 and :3 in
+        either direction, and return the full mapped dihedral (:1-:2-:3-:4) in
+        the orientation of `dihedral_atoms` so rule angles are applied to the
+        atoms they were defined for.
         """
         central = (dihedral_atoms[1], dihedral_atoms[2])
         central_rev = (dihedral_atoms[2], dihedral_atoms[1])
 
-        for pattern, rule, pos2, pos3 in self._compiled:
+        for pattern, rule, pos1, pos2, pos3, pos4 in self._compiled:
             for match in mol.GetSubstructMatches(pattern):
                 mc = (match[pos2], match[pos3])
-                if mc in (central, central_rev):
-                    return rule
+                if mc == central:
+                    return rule, (match[pos1], match[pos2], match[pos3], match[pos4])
+                if mc == central_rev:
+                    return rule, (match[pos4], match[pos3], match[pos2], match[pos1])
         return None
 
     def get_preferred_angles(
@@ -140,11 +147,36 @@ class TorsionLibrary:
             Preferred angles and weights; falls back to generic staggered angles
             (60°/180°/300°) when no rule matches.
         """
-        rule = self._match_dihedral(mol, dihedral_atoms)
-        if rule is not None:
+        result = self._match_dihedral(mol, dihedral_atoms)
+        if result is not None:
+            rule, _mapped = result
             return rule.angles_deg.copy(), rule.weights.copy()
         # Generic fallback: staggered sp3
         return [60.0, 180.0, 300.0], [1.0, 1.0, 1.0]
+
+    def get_preferred_angles_for_rotor(
+        self,
+        mol: Chem.Mol,
+        dihedral_atoms: tuple[int, int, int, int],
+    ) -> tuple[list[float], list[float], tuple[int, int, int, int]]:
+        """Get preferred angles, weights, and the dihedral they apply to.
+
+        The returned dihedral is the SMARTS-mapped (:1, :2, :3, :4) atoms
+        oriented like `dihedral_atoms` when a rule matches, or `dihedral_atoms`
+        itself when falling back to generic staggered angles.
+
+        Args:
+            mol: molecule to match
+            dihedral_atoms: atom indices defining the rotor dihedral
+
+        Returns:
+            Preferred angles, weights, and dihedral atoms to apply them to
+        """
+        result = self._match_dihedral(mol, dihedral_atoms)
+        if result is not None:
+            rule, mapped = result
+            return rule.angles_deg.copy(), rule.weights.copy(), mapped
+        return [60.0, 180.0, 300.0], [1.0, 1.0, 1.0], dihedral_atoms
 
     def match_rotor(
         self,
@@ -160,7 +192,8 @@ class TorsionLibrary:
         Returns:
             Matching rule, or None if no rule matches
         """
-        return self._match_dihedral(mol, dihedral_atoms)
+        result = self._match_dihedral(mol, dihedral_atoms)
+        return result[0] if result is not None else None
 
     @classmethod
     def from_json(cls, path: str | Path) -> Self:
