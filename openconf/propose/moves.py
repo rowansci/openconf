@@ -82,15 +82,18 @@ class MoveExecutor:
         metal_angles = np.linspace(0.0, 360.0, 12, endpoint=False)
         metal_weights = np.full(12, 1.0 / 12.0)
         self._rotor_angles: list[tuple[np.ndarray, np.ndarray]] = []
+        self._rotor_dihedral_atoms: list[tuple[int, int, int, int]] = []
         for rotor in rotor_model.rotors:
             if rotor.rotor_type == "metal_ligand":
                 self._rotor_angles.append((metal_angles, metal_weights))
+                self._rotor_dihedral_atoms.append(rotor.dihedral_atoms)
             else:
-                angles, weights = torsion_lib.get_preferred_angles(mol, rotor.dihedral_atoms)
+                angles, weights, mapped_dihedral = torsion_lib.get_preferred_angles_for_rotor(mol, rotor.dihedral_atoms)
                 angles_arr = np.array(angles, dtype=np.float64)
                 weights_arr = np.array(weights, dtype=np.float64)
                 weights_arr /= weights_arr.sum()
                 self._rotor_angles.append((angles_arr, weights_arr))
+                self._rotor_dihedral_atoms.append(mapped_dihedral)
 
         self.correlated_rotor_indices = [i for i, rotor in enumerate(rotor_model.rotors) if rotor.neighbors]
         self.crankable_rings = self._build_crankable_rings(mol, rotor_model)
@@ -324,8 +327,7 @@ class MoveExecutor:
         if not self.rotor_model.rotors:
             return
         rotor_idx = random.randrange(len(self.rotor_model.rotors))
-        rotor = self.rotor_model.rotors[rotor_idx]
-        _set_dihedral(self.mol, conf_id, rotor.dihedral_atoms, self.sample_angle(rotor_idx))
+        _set_dihedral(self.mol, conf_id, self._rotor_dihedral_atoms[rotor_idx], self.sample_angle(rotor_idx))
 
     def apply_multi_rotor_move(self, conf_id: int, n_rotors: int = 3) -> None:
         """Apply multiple independent rotor moves."""
@@ -334,8 +336,7 @@ class MoveExecutor:
         n = min(n_rotors, len(self.rotor_model.rotors))
         rotor_indices = random.sample(range(len(self.rotor_model.rotors)), n)
         for rotor_idx in rotor_indices:
-            rotor = self.rotor_model.rotors[rotor_idx]
-            _set_dihedral(self.mol, conf_id, rotor.dihedral_atoms, self.sample_angle(rotor_idx))
+            _set_dihedral(self.mol, conf_id, self._rotor_dihedral_atoms[rotor_idx], self.sample_angle(rotor_idx))
 
     def apply_correlated_move(self, conf_id: int) -> None:
         """Apply a correlated move across a local rotor neighborhood."""
@@ -347,8 +348,7 @@ class MoveExecutor:
         center_idx = random.choice(self.correlated_rotor_indices)
         center_rotor = self.rotor_model.rotors[center_idx]
         for rotor_idx in [center_idx, *center_rotor.neighbors]:
-            rotor = self.rotor_model.rotors[rotor_idx]
-            _set_dihedral(self.mol, conf_id, rotor.dihedral_atoms, self.sample_angle(rotor_idx))
+            _set_dihedral(self.mol, conf_id, self._rotor_dihedral_atoms[rotor_idx], self.sample_angle(rotor_idx))
 
     def apply_global_shake(self, conf_id: int) -> None:
         """Apply a global shake move."""
@@ -362,8 +362,7 @@ class MoveExecutor:
             range(len(self.rotor_model.rotors)), min(n_to_change, len(self.rotor_model.rotors))
         )
         for rotor_idx in rotor_indices:
-            rotor = self.rotor_model.rotors[rotor_idx]
-            _set_dihedral(self.mol, conf_id, rotor.dihedral_atoms, self.sample_angle(rotor_idx))
+            _set_dihedral(self.mol, conf_id, self._rotor_dihedral_atoms[rotor_idx], self.sample_angle(rotor_idx))
 
     def apply_crankshaft_move(self, conf_id: int) -> None:
         """Rotate an arc of ring atoms about the axis through two anchor atoms."""

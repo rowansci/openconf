@@ -46,7 +46,7 @@ def test_torsion_library():
     assert len(lib) > 0
 
     # Check that patterns compile
-    for pattern, _rule, _pos2, _pos3 in lib._compiled:
+    for pattern, _rule, _pos1, _pos2, _pos3, _pos4 in lib._compiled:
         assert pattern is not None
 
     assert get_default_torsion_library() is get_default_torsion_library()
@@ -811,6 +811,204 @@ def test_torsion_library_amide_preference():
             return
 
     pytest.skip("No C-N rotor found in test molecule")
+
+
+def _find_carbonyl_rotor_index(mol, rotor_model, hetero_symbol):
+    """Find a rotor between a carbonyl carbon and a heteroatom (O ester or N amide)."""
+    for idx, rotor in enumerate(rotor_model.rotors):
+        a, b = (mol.GetAtomWithIdx(i) for i in rotor.atom_idxs)
+        if {a.GetSymbol(), b.GetSymbol()} != {"C", hetero_symbol}:
+            continue
+        c_atom = a if a.GetSymbol() == "C" else b
+        if any(
+            nb.GetSymbol() == "O"
+            and mol.GetBondBetweenAtoms(c_atom.GetIdx(), nb.GetIdx()).GetBondType() == Chem.BondType.DOUBLE
+            for nb in c_atom.GetNeighbors()
+        ):
+            return idx
+    return None
+
+
+def test_torsion_library_applies_angles_to_mapped_dihedral(monkeypatch):
+    """Torsion moves set the SMARTS-mapped dihedral, not arbitrary rotor neighbors."""
+    from rdkit.Chem import AllChem
+
+    from openconf import ConformerConfig, TorsionLibrary
+    from openconf.perceive import build_rotor_model, prepare_molecule
+    from openconf.propose import moves
+    from openconf.propose.moves import MoveExecutor
+
+    mol = prepare_molecule(Chem.MolFromSmiles("CC(=O)OC"))
+    assert AllChem.EmbedMolecule(mol, randomSeed=42) == 0
+    rm = build_rotor_model(mol)
+    lib = TorsionLibrary()
+
+    ester_idx = _find_carbonyl_rotor_index(mol, rm, "O")
+    assert ester_idx is not None
+    rotor = rm.rotors[ester_idx]
+    rule = lib.match_rotor(mol, rotor.dihedral_atoms)
+    assert rule is not None
+
+    # Derive the SMARTS-mapped dihedral for this rotor.
+    pattern = Chem.MolFromSmarts(rule.smarts)
+    positions = {}
+    for i in range(pattern.GetNumAtoms()):
+        m = pattern.GetAtomWithIdx(i).GetAtomMapNum()
+        if m in (1, 2, 3, 4):
+            positions[m] = i
+    central = (rotor.dihedral_atoms[1], rotor.dihedral_atoms[2])
+    mapped = None
+    for match in mol.GetSubstructMatches(pattern):
+        mc = (match[positions[2]], match[positions[3]])
+        if mc == central:
+            mapped = (match[positions[1]], match[positions[2]], match[positions[3]], match[positions[4]])
+            break
+        if mc == central[::-1]:
+            mapped = (match[positions[4]], match[positions[3]], match[positions[2]], match[positions[1]])
+            break
+    assert mapped is not None
+    assert mapped != rotor.dihedral_atoms
+    assert mapped != rotor.dihedral_atoms[::-1]
+
+    executor = MoveExecutor(mol, rm, lib, ConformerConfig(random_seed=0))
+    monkeypatch.setattr(moves.random, "randrange", lambda _n: ester_idx)
+    monkeypatch.setattr(executor, "sample_angle", lambda _idx: 0.0)
+    executor.apply_single_rotor_move(0)
+
+    actual = rdMolTransforms.GetDihedralDeg(mol.GetConformer(0), *mapped)
+    assert abs(actual) < 1e-3, f"expected mapped dihedral 0°, got {actual:.2f}°"
+
+
+def test_torsion_library_symmetric_rotor_unchanged(monkeypatch):
+    """A symmetric C-C rotor (butane) keeps using the standard dihedral path."""
+    from rdkit.Chem import AllChem
+
+    from openconf import ConformerConfig, TorsionLibrary
+    from openconf.perceive import build_rotor_model, prepare_molecule
+    from openconf.propose import moves
+    from openconf.propose.moves import MoveExecutor
+
+    mol = prepare_molecule(Chem.MolFromSmiles("CCCC"))
+    assert AllChem.EmbedMolecule(mol, randomSeed=42) == 0
+    rm = build_rotor_model(mol)
+    lib = TorsionLibrary()
+
+    def heavy_degree(idx: int) -> int:
+        return sum(nb.GetAtomicNum() > 1 for nb in mol.GetAtomWithIdx(idx).GetNeighbors())
+
+    rotor_idx = next(i for i, rotor in enumerate(rm.rotors) if all(heavy_degree(a) >= 2 for a in rotor.atom_idxs))
+    rotor = rm.rotors[rotor_idx]
+    angles, _weights, mapped = lib.get_preferred_angles_for_rotor(mol, rotor.dihedral_atoms)
+    assert angles == [60.0, 180.0, 300.0]
+    assert mapped in (rotor.dihedral_atoms, rotor.dihedral_atoms[::-1])
+
+    executor = MoveExecutor(mol, rm, lib, ConformerConfig(random_seed=0))
+    monkeypatch.setattr(moves.random, "randrange", lambda _n: rotor_idx)
+    monkeypatch.setattr(executor, "sample_angle", lambda _idx: 60.0)
+    executor.apply_single_rotor_move(0)
+
+    actual = rdMolTransforms.GetDihedralDeg(mol.GetConformer(0), *mapped)
+    assert abs(actual - 60.0) < 1e-3, f"expected mapped dihedral 60°, got {actual:.2f}°"
+
+
+def test_torsion_library_amide_mapped_dihedral(monkeypatch):
+    """Amide C-N rotor applies the mapped carbonyl-O dihedral, not an arbitrary neighbor."""
+    from rdkit.Chem import AllChem
+
+    from openconf import ConformerConfig, TorsionLibrary
+    from openconf.perceive import build_rotor_model, prepare_molecule
+    from openconf.propose import moves
+    from openconf.propose.moves import MoveExecutor
+
+    mol = prepare_molecule(Chem.MolFromSmiles("CC(=O)NC"))
+    assert AllChem.EmbedMolecule(mol, randomSeed=42) == 0
+    rm = build_rotor_model(mol)
+    lib = TorsionLibrary()
+
+    amide_idx = _find_carbonyl_rotor_index(mol, rm, "N")
+    assert amide_idx is not None
+    rotor = rm.rotors[amide_idx]
+    rule = lib.match_rotor(mol, rotor.dihedral_atoms)
+    assert rule is not None
+    angles, _weights, mapped = lib.get_preferred_angles_for_rotor(mol, rotor.dihedral_atoms)
+    assert angles == [0.0]
+    assert mapped != rotor.dihedral_atoms
+    assert mapped != rotor.dihedral_atoms[::-1]
+
+    executor = MoveExecutor(mol, rm, lib, ConformerConfig(random_seed=0))
+    monkeypatch.setattr(moves.random, "randrange", lambda _n: amide_idx)
+    monkeypatch.setattr(executor, "sample_angle", lambda _idx: 0.0)
+    executor.apply_single_rotor_move(0)
+
+    actual = rdMolTransforms.GetDihedralDeg(mol.GetConformer(0), *mapped)
+    assert abs(actual) < 1e-3, f"expected mapped dihedral 0°, got {actual:.2f}°"
+
+
+def test_torsion_library_reversed_smarts_match(monkeypatch):
+    """A rule whose :2-:3 match is reversed applies its angle to the standard dihedral."""
+    from rdkit.Chem import AllChem
+
+    from openconf import ConformerConfig
+    from openconf.perceive import build_rotor_model, prepare_molecule
+    from openconf.propose import moves
+    from openconf.propose.moves import MoveExecutor
+    from openconf.torsionlib import TorsionLibrary, TorsionRule
+
+    mol = prepare_molecule(Chem.MolFromSmiles("CC(=O)OC"))
+    assert AllChem.EmbedMolecule(mol, randomSeed=42) == 0
+    rm = build_rotor_model(mol)
+    lib = TorsionLibrary(
+        rules=[TorsionRule(smarts="[C:1][O:2][C:3](=[O:4])", angles_deg=[120.0], name="reversed-match")]
+    )
+
+    ester_idx = _find_carbonyl_rotor_index(mol, rm, "O")
+    assert ester_idx is not None
+    rotor = rm.rotors[ester_idx]
+    angles, _weights, mapped = lib.get_preferred_angles_for_rotor(mol, rotor.dihedral_atoms)
+    assert angles == [120.0]
+    assert mapped == (2, 1, 3, 4)
+
+    executor = MoveExecutor(mol, rm, lib, ConformerConfig(random_seed=0))
+    monkeypatch.setattr(moves.random, "randrange", lambda _n: ester_idx)
+    monkeypatch.setattr(executor, "sample_angle", lambda _idx: 120.0)
+    executor.apply_single_rotor_move(0)
+
+    actual = rdMolTransforms.GetDihedralDeg(mol.GetConformer(0), *mapped)
+    assert abs(actual - 120.0) < 1e-3, f"expected mapped dihedral 120°, got {actual:.2f}°"
+
+
+def test_torsion_library_incomplete_rule_falls_back(monkeypatch):
+    """A rule missing :1/:4 is skipped and rotor uses the generic fallback."""
+    from rdkit.Chem import AllChem
+
+    from openconf import ConformerConfig
+    from openconf.perceive import build_rotor_model, prepare_molecule
+    from openconf.propose import moves
+    from openconf.propose.moves import MoveExecutor
+    from openconf.torsionlib import TorsionLibrary, TorsionRule
+
+    mol = prepare_molecule(Chem.MolFromSmiles("CC(=O)OC"))
+    assert AllChem.EmbedMolecule(mol, randomSeed=42) == 0
+    rm = build_rotor_model(mol)
+    lib = TorsionLibrary(rules=[TorsionRule(smarts="[C:2]-[O:3]", angles_deg=[0.0], name="incomplete")])
+    assert len(lib._compiled) == 0
+
+    ester_idx = _find_carbonyl_rotor_index(mol, rm, "O")
+    assert ester_idx is not None
+    rotor = rm.rotors[ester_idx]
+    assert lib.match_rotor(mol, rotor.dihedral_atoms) is None
+    angles, weights, mapped = lib.get_preferred_angles_for_rotor(mol, rotor.dihedral_atoms)
+    assert angles == [60.0, 180.0, 300.0]
+    assert weights == [1.0, 1.0, 1.0]
+    assert mapped == rotor.dihedral_atoms
+
+    executor = MoveExecutor(mol, rm, lib, ConformerConfig(random_seed=0))
+    monkeypatch.setattr(moves.random, "randrange", lambda _n: ester_idx)
+    monkeypatch.setattr(executor, "sample_angle", lambda _idx: 60.0)
+    executor.apply_single_rotor_move(0)
+
+    actual = rdMolTransforms.GetDihedralDeg(mol.GetConformer(0), *rotor.dihedral_atoms)
+    assert abs(actual - 60.0) < 1e-3, f"expected fallback dihedral 60°, got {actual:.2f}°"
 
 
 def test_torsion_library_roundtrip(tmp_path):
